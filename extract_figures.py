@@ -130,21 +130,37 @@ def horizontal_overlap(a: fitz.Rect, b: fitz.Rect) -> float:
     return max(0.0, min(a.x1, b.x1) - max(a.x0, b.x0))
 
 
-def visual_rects(page: fitz.Page) -> list[fitz.Rect]:
-    rects: list[fitz.Rect] = []
-
-    for block in page.get_text("dict").get("blocks", []):
-        if block.get("type") == 1:
-            rect = fitz.Rect(block["bbox"])
-            if rect.width > 8 and rect.height > 8:
-                rects.append(rect)
+def drawing_rects(page: fitz.Page) -> list[fitz.Rect]:
+    drawing_rects: list[fitz.Rect] = []
 
     for drawing in page.get_drawings():
         rect = fitz.Rect(drawing["rect"])
         if rect.width > 8 and rect.height > 8:
-            rects.append(rect)
+            drawing_rects.append(rect)
 
-    return rects
+    return drawing_rects
+
+
+def drawing_frame_above_caption(
+    page: fitz.Page,
+    column: fitz.Rect,
+    caption_bbox: fitz.Rect,
+) -> Optional[fitz.Rect]:
+    usable_frames: list[fitz.Rect] = []
+    for rect in drawing_rects(page):
+        clipped = rect & column
+        if clipped.width < 40 or clipped.height < 40:
+            continue
+        if clipped.y0 >= caption_bbox.y0 or clipped.y1 > caption_bbox.y0 + 2:
+            continue
+        if horizontal_overlap(clipped, column) < clipped.width * 0.9:
+            continue
+        usable_frames.append(clipped)
+
+    if not usable_frames:
+        return None
+
+    return max(usable_frames, key=lambda rect: rect.width * rect.height)
 
 
 def caption_column_bounds(
@@ -185,34 +201,15 @@ def visual_crop_above_caption(
     )
     column = fitz.Rect(left_bound, page_rect.y0, right_bound, caption_bbox.y0)
 
-    candidates: list[fitz.Rect] = []
-    for rect in visual_rects(page):
-        if rect.y0 >= caption_bbox.y0 or rect.y1 < page_rect.y0 + margin:
-            continue
-        if horizontal_overlap(rect, column) < min(rect.width, column.width) * 0.2:
-            continue
-        clipped = rect & column
-        if clipped.width > 8 and clipped.height > 8:
-            candidates.append(clipped)
+    frame_crop = drawing_frame_above_caption(
+        page=page,
+        column=column,
+        caption_bbox=caption_bbox,
+    )
+    if frame_crop is not None:
+        return expand(frame_crop, margin / 2, page_rect)
 
-    if not candidates:
-        return None
-
-    candidates.sort(key=lambda rect: rect.y1, reverse=True)
-    selected = [candidates[0]]
-    group = fitz.Rect(candidates[0])
-    max_vertical_gap = 36
-
-    for rect in candidates[1:]:
-        if group.y0 - rect.y1 <= max_vertical_gap:
-            selected.append(rect)
-            group |= rect
-
-    crop = fitz.Rect(selected[0])
-    for rect in selected[1:]:
-        crop |= rect
-
-    return expand(crop, margin / 2, page_rect)
+    return None
 
 
 def choose_crop_above_caption(
@@ -233,6 +230,8 @@ def choose_crop_above_caption(
         margin=margin,
     )
     if visual_crop is not None:
+        bottom_limit = caption_bbox.y1 if include_caption else caption_bbox.y0 - margin / 2
+        visual_crop.y1 = min(visual_crop.y1, bottom_limit)
         if include_caption:
             visual_crop |= caption_bbox
         return visual_crop & page_rect
